@@ -9,12 +9,20 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/CodeClarityCE/plugin-sbom-javascript/src/types"
 	packageManager "github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js/packageManager"
+)
+
+// The reasons shown for a workspace that is not analyzed.
+const (
+	notAFolder         = "the workspace is not a folder"
+	unreadableManifest = "package.json could not be read"
 )
 
 func ReadPackageFiles(directory string) (projectInformation types.ProjectInformation, err error) {
@@ -63,10 +71,23 @@ func ReadPackageFiles(directory string) (projectInformation types.ProjectInforma
 	project.PackageFileData = packageFile
 	project.WorkSpacesPackageFileData = make(map[string]types.PackageFile)
 
+	skip := func(workspace, reason string) {
+		folder := types.SkippedFolder{Path: path.Clean(workspace), Reason: reason}
+		if !matchesAnyWorkspacePattern(folder.Path, excluded) && !slices.Contains(project.SkippedFolders, folder) {
+			log.Printf("Skipped workspace %s: %s", folder.Path, folder.Reason)
+			project.SkippedFolders = append(project.SkippedFolders, folder)
+		}
+	}
+
 	// If lockfile contains workspaces
 	for _, workspace := range packageFile.WorkSpaces {
 		// Find and read the lockfiles
 		if strings.Contains(workspace, "*") {
+			beforePattern, _, _ := strings.Cut(workspace, "*")
+			if parent := path.Dir(beforePattern); isFile(projectRoot, parent) {
+				skip(parent, notAFolder)
+				continue
+			}
 			root := filepath.Join(directory, strings.ReplaceAll(workspace, "*", ""))
 			for workspace_found := range all_projects {
 				if strings.Contains(workspace_found, root) {
@@ -92,15 +113,23 @@ func ReadPackageFiles(directory string) (projectInformation types.ProjectInforma
 
 		} else {
 			packageFileData, err := projectRoot.ReadFile(filepath.Join(workspace, "package.json"))
+			if errors.Is(err, fs.ErrNotExist) {
+				// A missing workspace has nothing to analyze
+				continue
+			}
+			if errors.Is(err, syscall.ENOTDIR) {
+				skip(workspace, notAFolder)
+				continue
+			}
 			if err != nil {
-				// Skip missing workspace directories and ones outside the project
+				skip(workspace, unreadableManifest)
 				continue
 			}
 			// Parse the package file
 			var workspacePackageFile types.PackageFile
 			err = json.Unmarshal(packageFileData, &workspacePackageFile)
 			if err != nil {
-				// Skip workspaces with invalid package.json
+				skip(workspace, unreadableManifest)
 				continue
 			}
 			// Add the workspace package file to the package manifest
@@ -115,6 +144,15 @@ func ReadPackageFiles(directory string) (projectInformation types.ProjectInforma
 	}
 
 	return project, nil
+}
+
+// isFile reports whether name, or a folder on the way to it, is a file.
+func isFile(root *os.Root, name string) bool {
+	info, err := root.Stat(name)
+	if err != nil {
+		return errors.Is(err, syscall.ENOTDIR)
+	}
+	return !info.IsDir()
 }
 
 // readPnpmWorkspacePatterns reads the package patterns in pnpm-workspace.yaml.

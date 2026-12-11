@@ -2,6 +2,7 @@ package sbom
 
 import (
 	"github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js/packageManager"
+	boilerplates "github.com/CodeClarityCE/utility-boilerplates"
 	codeclarity "github.com/CodeClarityCE/utility-types/codeclarity_db"
 	"github.com/CodeClarityCE/utility-types/exceptions"
 )
@@ -61,6 +62,8 @@ type WorkSpaceDependency struct {
 type Output struct {
 	WorkSpaces   map[string]WorkSpace `json:"workspaces"`
 	AnalysisInfo AnalysisInfo         `json:"analysis_info"`
+	// Workspaces that were listed but not analyzed, and why
+	SkippedFolders []boilerplates.SkippedFolder `json:"skipped_folders,omitempty"`
 }
 
 type AnalysisInfo struct {
@@ -105,5 +108,8 @@ func ConvertSbomToMap(sbom Output) map[string]any {
 	sbomMap := make(map[string]any)
 	sbomMap["workspaces"] = sbom.WorkSpaces
 	sbomMap["analysis_info"] = sbom.AnalysisInfo
+	if len(sbom.SkippedFolders) > 0 {
+		sbomMap["skipped_folders"] = sbom.SkippedFolders
+	}
 	return sbomMap
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js/packageManager"
+	boilerplates "github.com/CodeClarityCE/utility-boilerplates"
 )
 
 // WorkspacesField accepts the npm/yarn `workspaces` key in either supported
@@ -43,6 +44,9 @@ type PackageFile struct {
 	WorkSpaces           WorkspacesField   `json:"workspaces"`
 }
 
+// SkippedFolder is a workspace that was listed but not analyzed, and why.
+type SkippedFolder = boilerplates.SkippedFolder
+
 type ProjectInformation struct {
 	RelativeLockFilePath      string
 	RelativePackagePath       string
@@ -52,6 +56,7 @@ type ProjectInformation struct {
 	PackageManager            packageManager.PACKAGE_MANAGER
 	WorkSpaces                map[string]string
 	WorkSpacesPackageFileData map[string]PackageFile
+	SkippedFolders            []SkippedFolder
 }
 
 type Versions struct {
