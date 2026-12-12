@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"os"
@@ -28,6 +29,7 @@ const (
 	outsideProject     = "the workspace is outside the project"
 	patternUnsupported = "the workspace pattern is not supported"
 	tooManyPatterns    = "the project lists too many workspace patterns, so this one and those after it were not read"
+	tooManyBraces      = "the braces in the workspace pattern give too many patterns"
 )
 
 // project writes files into a new folder. A body starting with "-> " makes a symbolic link.
@@ -347,33 +349,47 @@ func TestHostilePatternsHaveBoundedCost(t *testing.T) {
 	for i := range 10 {
 		links[fmt.Sprintf("l%d", i)] = "-> ."
 	}
+	// Nested yarn 2+ workspaces: 2,000 that each list their neighbours, and a chain 300 deep.
+	neighbours := map[string]string{}
+	for i := range 2000 {
+		neighbours[fmt.Sprintf("p/w%05d/package.json", i)] = `{"name": "w", "workspaces": ["../*"]}`
+	}
+	chain := map[string]string{}
+	for i := 1; i <= 300; i++ {
+		chain[strings.Repeat("w/", i)+"package.json"] = `{"name": "w", "workspaces": ["**", "../**", "w"]}`
+	}
 	tests := []struct {
 		name     string
 		lock     string
 		patterns []string
+		files    map[string]string
+		cpu      time.Duration
 	}{
-		{"200,000 times **", "package-lock.json", repeated(200_000, "**")},
-		{"200,000 different **", "package-lock.json", repeated(200_000, "**/x%d/**")},
-		{"repeated **", "yarn.lock", []string{strings.Repeat("**/a/", 200) + "b"}},
-		{"repeated *", "yarn.lock", []string{strings.Repeat("*a", 200) + "b/" + strings.Repeat("*/", 200)}},
-		{"braces", "yarn.lock", []string{strings.Repeat("{a,b}/", 40) + "*", strings.Repeat("{a,", 300) + strings.Repeat("}", 300)}},
-		{"links to itself", "yarn.lock", []string{"*", strings.Repeat("*/", 50), "l0/l1/l2/**"}},
-		{"many exclusions, then patterns, yarn", "yarn.lock", slices.Concat(repeated(100_000, "!a%d"), repeated(100_000, "b%d"))},
-		{"many exclusions, then patterns, npm", "package-lock.json", slices.Concat(repeated(50_000, "!a%d"), repeated(50_000, "b%d"))},
-		{"many patterns, then exclusions, npm", "package-lock.json", slices.Concat(repeated(50_000, "b%d"), repeated(50_000, "!a%d"))},
-		{"many deep exclusions", "package-lock.json", append(repeated(20_000, "!**/a/**/a/**/x%d/**"), "**")},
-		{"long patterns", "package-lock.json", repeated(10_000, strings.Repeat("**/a/", 200)+"x%d")},
+		{"nested workspaces listing their neighbours", "yarn.lock", []string{"p/*"}, neighbours, 0},
+		{"chain of nested workspaces", "yarn.lock", []string{"w"}, chain, 4 * time.Second},
+		{"200,000 times **", "package-lock.json", repeated(200_000, "**"), nil, 0},
+		{"200,000 different **", "package-lock.json", repeated(200_000, "**/x%d/**"), nil, 0},
+		{"repeated **", "yarn.lock", []string{strings.Repeat("**/a/", 200) + "b"}, nil, 0},
+		{"repeated *", "yarn.lock", []string{strings.Repeat("*a", 200) + "b/" + strings.Repeat("*/", 200)}, nil, 0},
+		{"braces", "yarn.lock", []string{strings.Repeat("{a,b}/", 40) + "*", strings.Repeat("{a,", 300) + strings.Repeat("}", 300)}, nil, 0},
+		{"links to itself", "yarn.lock", []string{"*", strings.Repeat("*/", 50), "l0/l1/l2/**"}, nil, 0},
+		{"many exclusions, then patterns, yarn", "yarn.lock", slices.Concat(repeated(100_000, "!a%d"), repeated(100_000, "b%d")), nil, 0},
+		{"many exclusions, then patterns, npm", "package-lock.json", slices.Concat(repeated(50_000, "!a%d"), repeated(50_000, "b%d")), nil, 0},
+		{"many patterns, then exclusions, npm", "package-lock.json", slices.Concat(repeated(50_000, "b%d"), repeated(50_000, "!a%d")), nil, 0},
+		{"many deep exclusions", "package-lock.json", append(repeated(20_000, "!**/a/**/a/**/x%d/**"), "**"), nil, 0},
+		{"long patterns", "package-lock.json", repeated(10_000, strings.Repeat("**/a/", 200)+"x%d"), nil, 0},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			files := withPackages(maps.Clone(links), deep)
+			maps.Copy(files, test.files)
 			files[test.lock] = map[string]string{"yarn.lock": berryLock, "package-lock.json": npmLock}[test.lock]
 			files["package.json"] = workspaces(test.patterns...)
 			used, _ := measure(t, project(t, files))
 			t.Logf("peak heap %d MB, allocated %d MB, cpu %v", used.peakHeap>>20, used.allocated>>20, used.cpu)
 			assert.Less(t, used.peakHeap, uint64(96<<20))
 			assert.Less(t, used.allocated, uint64(1<<30))
-			assert.Less(t, used.cpu, 20*time.Second)
+			assert.Less(t, used.cpu, cmp.Or(test.cpu, 20*time.Second))
 		})
 	}
 }
@@ -385,6 +401,33 @@ func TestTooManyPatternsAreReported(t *testing.T) {
 		"package-lock.json": npmLock,
 	}, "p/a")))
 	assert.Contains(t, skipped, types.SkippedFolder{Path: "x9999", Reason: tooManyPatterns})
+}
+
+func TestPatternWithTooManyBracesIsReportedAlone(t *testing.T) {
+	braces := strings.Repeat("{a,b}", 14) + "/x"
+	names, skipped := find(t, project(t, withPackages(map[string]string{
+		"package.json":      workspaces(braces, "p/*"),
+		"package-lock.json": npmLock,
+	}, "p/a")))
+	assert.Equal(t, []string{"p/a"}, names)
+	assert.Equal(t, []types.SkippedFolder{{Path: braces, Reason: tooManyBraces}}, skipped)
+}
+
+func TestPnpmFollowsAliasesToText(t *testing.T) {
+	names, skipped := find(t, project(t, withPackages(map[string]string{
+		"package.json":        `{"name": "root"}`,
+		"pnpm-lock.yaml":      pnpmLock,
+		"pnpm-workspace.yaml": "base: &p 'p/*'\nlist: &l\n  - *p\n  - 'q/*'\nnested: &n [a, b]\npackages: *l\nother:\n  - *n\n",
+	}, "p/a", "q/a")))
+	assert.Equal(t, []string{"p/a", "q/a"}, names)
+	assert.Empty(t, skipped)
+
+	_, skipped = find(t, project(t, withPackages(map[string]string{
+		"package.json":        `{"name": "root"}`,
+		"pnpm-lock.yaml":      pnpmLock,
+		"pnpm-workspace.yaml": "nested: &n [a, b]\npackages:\n  - *n\n",
+	})))
+	assert.Equal(t, []types.SkippedFolder{{Path: "[...]", Reason: patternUnsupported}}, skipped)
 }
 
 func TestPnpmReadsOnlyItsWorkspaceFile(t *testing.T) {

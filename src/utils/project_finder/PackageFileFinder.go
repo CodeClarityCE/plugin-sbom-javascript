@@ -74,15 +74,18 @@ func readPnpmWorkspacePatterns(root *os.Root) (types.WorkspacesField, bool, erro
 	if err := yaml.Unmarshal(data, &manifest); err != nil {
 		return nil, true, fmt.Errorf("parsing pnpm-workspace.yaml: %w", err)
 	}
-	entries := []*yaml.Node{&manifest.Packages}
-	switch manifest.Packages.Kind {
+	// An alias is followed one step, to the value it names, which is never expanded further.
+	packages := followAlias(&manifest.Packages)
+	entries := []*yaml.Node{packages}
+	switch packages.Kind {
 	case 0:
 		return nil, true, nil
 	case yaml.SequenceNode:
-		entries = manifest.Packages.Content
+		entries = packages.Content
 	}
 	var patterns types.WorkspacesField
 	for _, entry := range entries {
+		entry = followAlias(entry)
 		switch {
 		case entry.Kind == yaml.ScalarNode && entry.Tag == "!!str":
 			patterns = append(patterns, types.WorkspacePattern{Text: entry.Value})
@@ -97,6 +100,13 @@ func readPnpmWorkspacePatterns(root *os.Root) (types.WorkspacesField, bool, erro
 		}
 	}
 	return patterns, true, nil
+}
+
+func followAlias(node *yaml.Node) *yaml.Node {
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		return node.Alias
+	}
+	return node
 }
 
 // findProject finds the package.json and lock file in directory.

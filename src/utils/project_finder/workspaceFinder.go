@@ -26,6 +26,7 @@ const (
 	unsupportedPattern = "the workspace pattern is not supported"
 	tooManyFolders     = "the workspace patterns match too many folders, so some were not searched"
 	tooManyPatterns    = "the project lists too many workspace patterns, so this one and those after it were not read"
+	tooManyBraces      = "the braces in the workspace pattern give too many patterns"
 )
 
 const (
@@ -33,6 +34,8 @@ const (
 	searchBudget = 500_000_000
 	// What opening a file or folder costs, for each folder in its path.
 	openCost = 500
+	// What reading one entry of a folder costs.
+	entryCost = 200
 	// What reading one byte of a package.json costs.
 	byteCost = 4
 	// The most workspace patterns read in a project, after expanding braces,
@@ -75,6 +78,10 @@ type workspaceFinder struct {
 	visited       map[string]bool
 	skipped       []types.SkippedFolder
 	reported      map[string]bool
+	// Whether each folder checked is reached through a symbolic link.
+	linked map[string]bool
+	// Workspaces whose own workspace patterns are still to be searched, in yarn 2 and later.
+	nested []string
 	// Patterns and their folder names read so far, and positions in them kept for the folders being searched.
 	patterns   int
 	segments   int
@@ -94,6 +101,7 @@ func newWorkspaceFinder(root *os.Root, project types.ProjectInformation, limit b
 		found:         map[string]types.PackageFile{},
 		visited:       map[string]bool{".": true},
 		reported:      map[string]bool{},
+		linked:        map[string]bool{".": false},
 		excludeHidden: project.PackageManager != packageManager.PNPM,
 	}
 	if project.PackageManager == packageManager.YARN {
@@ -111,6 +119,10 @@ func (f *workspaceFinder) findAll(patterns types.WorkspacesField) (map[string]ty
 		patterns = append(slices.Clone(patterns), types.WorkspacePattern{Text: "!**/bower_components/**"})
 	}
 	f.find(".", patterns)
+	// Nested workspaces are searched after the search that found them, so no folder listing is held meanwhile.
+	for i := 0; i < len(f.nested) && f.limit > 0; i++ {
+		f.find(f.nested[i], f.found[f.nested[i]].WorkSpaces)
+	}
 	if f.limit == 0 {
 		f.skip(".", tooManyFolders)
 	}
@@ -255,17 +267,12 @@ func (f *workspaceFinder) readFolder(folder string) []fs.DirEntry {
 	if !f.spendOpen(folder) {
 		return nil
 	}
-	info, err := f.root.Stat(folder)
-	if err == nil && !info.IsDir() {
-		err = syscall.ENOTDIR
-	}
+	// O_DIRECTORY refuses anything but a folder, without waiting on a pipe.
 	var entries []fs.DirEntry
+	opened, err := f.root.OpenFile(folder, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
 	if err == nil {
-		var opened *os.File
-		if opened, err = f.root.Open(folder); err == nil {
-			entries, err = opened.ReadDir(-1)
-			_ = opened.Close()
-		}
+		entries, err = opened.ReadDir(-1)
+		_ = opened.Close()
 	}
 	switch {
 	case err == nil, errors.Is(err, fs.ErrNotExist):
@@ -274,7 +281,7 @@ func (f *workspaceFinder) readFolder(folder string) []fs.DirEntry {
 	default:
 		f.skip(folder, unreadableFolder)
 	}
-	if !f.limit.spend(len(entries)) {
+	if !f.limit.spend(entryCost * len(entries)) {
 		return nil
 	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
@@ -305,18 +312,22 @@ func (f *workspaceFinder) addWorkspace(folder string, isFolder bool) {
 
 	// In yarn 2 and later, a workspace can list its own workspaces.
 	if f.yarnBerry && len(manifest.WorkSpaces) > 0 && !f.hasLink(folder) {
-		f.find(folder, manifest.WorkSpaces)
+		f.nested = append(f.nested, folder)
 	}
 }
 
 // hasLink reports whether a folder is reached through a symbolic link.
 func (f *workspaceFinder) hasLink(folder string) bool {
-	for ; folder != "."; folder = path.Dir(folder) {
-		if info, err := f.root.Lstat(folder); err != nil || info.Mode()&fs.ModeSymlink != 0 {
-			return true
-		}
+	if linked, ok := f.linked[folder]; ok {
+		return linked
 	}
-	return false
+	if !f.spendOpen(folder) {
+		return true
+	}
+	info, err := f.root.Lstat(folder)
+	linked := err != nil || info.Mode()&fs.ModeSymlink != 0 || f.hasLink(path.Dir(folder))
+	f.linked[folder] = linked
+	return linked
 }
 
 func (f *workspaceFinder) spendOpen(folder string) bool {
@@ -461,6 +472,10 @@ func (f *workspaceFinder) parsePattern(folder, text string) (parsed []pattern, r
 	// The pattern itself was already counted.
 	left := maxPatterns - f.patterns + 1
 	expanded, reason := expandBraces(text, &f.limit, &left)
+	if reason == tooManyPatterns {
+		// Only this pattern is dropped: those after it may still fit.
+		return nil, tooManyBraces
+	}
 	if reason != "" {
 		return nil, reason
 	}

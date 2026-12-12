@@ -44,31 +44,40 @@ func (w *WorkspacesField) UnmarshalJSON(data []byte) error {
 	if string(bytes.TrimSpace(data)) == "null" {
 		return nil
 	}
-	var entries []json.RawMessage
-	if err := json.Unmarshal(data, &entries); err != nil {
-		var object struct {
-			Packages json.RawMessage `json:"packages"`
-		}
-		if json.Unmarshal(data, &object) != nil {
-			// Neither a list nor an object: one entry to report.
-			entries = []json.RawMessage{data}
-		} else if object.Packages != nil && json.Unmarshal(object.Packages, &entries) != nil {
-			entries = []json.RawMessage{object.Packages}
-		}
+	// Each entry is decoded in place by WorkspacePattern.UnmarshalJSON.
+	if json.Unmarshal(data, (*[]WorkspacePattern)(w)) == nil {
+		return nil
 	}
-	for _, entry := range entries {
-		var text string
-		if json.Unmarshal(entry, &text) == nil && string(entry) != "null" {
-			*w = append(*w, WorkspacePattern{Text: text})
-			continue
-		}
-		var compact bytes.Buffer
-		if json.Compact(&compact, entry) != nil {
-			compact.Write(entry)
-		}
-		*w = append(*w, NotTextPattern(compact.String()))
+	*w = nil
+	var object struct {
+		Packages json.RawMessage `json:"packages"`
+	}
+	if json.Unmarshal(data, &object) != nil {
+		// Neither a list nor an object: one entry to report.
+		*w = WorkspacesField{notTextEntry(data)}
+	} else if object.Packages != nil && json.Unmarshal(object.Packages, (*[]WorkspacePattern)(w)) != nil {
+		*w = WorkspacesField{notTextEntry(object.Packages)}
 	}
 	return nil
+}
+
+// UnmarshalJSON keeps a string as a pattern and anything else as an entry to report.
+func (p *WorkspacePattern) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' && json.Unmarshal(data, &p.Text) == nil {
+		p.NotText = false
+		return nil
+	}
+	*p = notTextEntry(data)
+	return nil
+}
+
+// notTextEntry is an entry to report, shown as compact JSON.
+func notTextEntry(data []byte) WorkspacePattern {
+	var compact bytes.Buffer
+	if json.Compact(&compact, data) != nil {
+		compact.Write(data)
+	}
+	return NotTextPattern(compact.String())
 }
 
 type PackageFile struct {
