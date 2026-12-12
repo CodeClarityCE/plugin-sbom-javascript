@@ -31,9 +31,9 @@ const (
 
 const (
 	// What a workspace search may cost: about one unit per byte compared.
-	searchBudget = 500_000_000
+	searchBudget = 1_000_000_000
 	// What opening a file or folder costs, for each folder in its path.
-	openCost = 500
+	openCost = 2500
 	// What reading one entry of a folder costs.
 	entryCost = 200
 	// What reading one byte of a package.json costs.
@@ -78,6 +78,9 @@ type workspaceFinder struct {
 	visited       map[string]bool
 	skipped       []types.SkippedFolder
 	reported      map[string]bool
+	// The last folder listed, kept because nested workspaces often list the same one.
+	lastFolder  string
+	lastEntries []fs.DirEntry
 	// Whether each folder checked is reached through a symbolic link.
 	linked map[string]bool
 	// Workspaces whose own workspace patterns are still to be searched, in yarn 2 and later.
@@ -267,6 +270,13 @@ func (f *workspaceFinder) readFolder(folder string) []fs.DirEntry {
 	if !f.spendOpen(folder) {
 		return nil
 	}
+	if folder == f.lastFolder && f.lastEntries != nil {
+		// Charged as if read again, so the result doesn't depend on the order of searches.
+		if !f.limit.spend(entryCost * len(f.lastEntries)) {
+			return nil
+		}
+		return f.lastEntries
+	}
 	// O_DIRECTORY refuses anything but a folder, without waiting on a pipe.
 	var entries []fs.DirEntry
 	opened, err := f.root.OpenFile(folder, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
@@ -285,6 +295,7 @@ func (f *workspaceFinder) readFolder(folder string) []fs.DirEntry {
 		return nil
 	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
+	f.lastFolder, f.lastEntries = folder, entries
 	return entries
 }
 

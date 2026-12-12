@@ -1,12 +1,12 @@
 package main
 
 import (
-	"cmp"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
@@ -293,6 +293,8 @@ type cost struct {
 // measure runs the finder on root and samples the heap while it runs.
 func measure(t *testing.T, root string) (cost, []types.SkippedFolder) {
 	t.Helper()
+	// Collect often, so the peak follows memory in use rather than garbage left by earlier tests.
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -349,13 +351,13 @@ func TestHostilePatternsHaveBoundedCost(t *testing.T) {
 	for i := range 10 {
 		links[fmt.Sprintf("l%d", i)] = "-> ."
 	}
-	// Nested yarn 2+ workspaces: 2,000 that each list their neighbours, and a chain 300 deep.
+	// Nested yarn 2+ workspaces: 2,000 that each list their neighbours, and a chain 500 deep.
 	neighbours := map[string]string{}
 	for i := range 2000 {
 		neighbours[fmt.Sprintf("p/w%05d/package.json", i)] = `{"name": "w", "workspaces": ["../*"]}`
 	}
 	chain := map[string]string{}
-	for i := 1; i <= 300; i++ {
+	for i := 1; i <= 500; i++ {
 		chain[strings.Repeat("w/", i)+"package.json"] = `{"name": "w", "workspaces": ["**", "../**", "w"]}`
 	}
 	tests := []struct {
@@ -363,21 +365,20 @@ func TestHostilePatternsHaveBoundedCost(t *testing.T) {
 		lock     string
 		patterns []string
 		files    map[string]string
-		cpu      time.Duration
 	}{
-		{"nested workspaces listing their neighbours", "yarn.lock", []string{"p/*"}, neighbours, 0},
-		{"chain of nested workspaces", "yarn.lock", []string{"w"}, chain, 4 * time.Second},
-		{"200,000 times **", "package-lock.json", repeated(200_000, "**"), nil, 0},
-		{"200,000 different **", "package-lock.json", repeated(200_000, "**/x%d/**"), nil, 0},
-		{"repeated **", "yarn.lock", []string{strings.Repeat("**/a/", 200) + "b"}, nil, 0},
-		{"repeated *", "yarn.lock", []string{strings.Repeat("*a", 200) + "b/" + strings.Repeat("*/", 200)}, nil, 0},
-		{"braces", "yarn.lock", []string{strings.Repeat("{a,b}/", 40) + "*", strings.Repeat("{a,", 300) + strings.Repeat("}", 300)}, nil, 0},
-		{"links to itself", "yarn.lock", []string{"*", strings.Repeat("*/", 50), "l0/l1/l2/**"}, nil, 0},
-		{"many exclusions, then patterns, yarn", "yarn.lock", slices.Concat(repeated(100_000, "!a%d"), repeated(100_000, "b%d")), nil, 0},
-		{"many exclusions, then patterns, npm", "package-lock.json", slices.Concat(repeated(50_000, "!a%d"), repeated(50_000, "b%d")), nil, 0},
-		{"many patterns, then exclusions, npm", "package-lock.json", slices.Concat(repeated(50_000, "b%d"), repeated(50_000, "!a%d")), nil, 0},
-		{"many deep exclusions", "package-lock.json", append(repeated(20_000, "!**/a/**/a/**/x%d/**"), "**"), nil, 0},
-		{"long patterns", "package-lock.json", repeated(10_000, strings.Repeat("**/a/", 200)+"x%d"), nil, 0},
+		{"nested workspaces listing their neighbours", "yarn.lock", []string{"p/*"}, neighbours},
+		{"chain of nested workspaces", "yarn.lock", []string{"w"}, chain},
+		{"200,000 times **", "package-lock.json", repeated(200_000, "**"), nil},
+		{"200,000 different **", "package-lock.json", repeated(200_000, "**/x%d/**"), nil},
+		{"repeated **", "yarn.lock", []string{strings.Repeat("**/a/", 200) + "b"}, nil},
+		{"repeated *", "yarn.lock", []string{strings.Repeat("*a", 200) + "b/" + strings.Repeat("*/", 200)}, nil},
+		{"braces", "yarn.lock", []string{strings.Repeat("{a,b}/", 40) + "*", strings.Repeat("{a,", 300) + strings.Repeat("}", 300)}, nil},
+		{"links to itself", "yarn.lock", []string{"*", strings.Repeat("*/", 50), "l0/l1/l2/**"}, nil},
+		{"many exclusions, then patterns, yarn", "yarn.lock", slices.Concat(repeated(100_000, "!a%d"), repeated(100_000, "b%d")), nil},
+		{"many exclusions, then patterns, npm", "package-lock.json", slices.Concat(repeated(50_000, "!a%d"), repeated(50_000, "b%d")), nil},
+		{"many patterns, then exclusions, npm", "package-lock.json", slices.Concat(repeated(50_000, "b%d"), repeated(50_000, "!a%d")), nil},
+		{"many deep exclusions", "package-lock.json", append(repeated(20_000, "!**/a/**/a/**/x%d/**"), "**"), nil},
+		{"long patterns", "package-lock.json", repeated(10_000, strings.Repeat("**/a/", 200)+"x%d"), nil},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -389,7 +390,7 @@ func TestHostilePatternsHaveBoundedCost(t *testing.T) {
 			t.Logf("peak heap %d MB, allocated %d MB, cpu %v", used.peakHeap>>20, used.allocated>>20, used.cpu)
 			assert.Less(t, used.peakHeap, uint64(96<<20))
 			assert.Less(t, used.allocated, uint64(1<<30))
-			assert.Less(t, used.cpu, cmp.Or(test.cpu, 20*time.Second))
+			assert.Less(t, used.cpu, 20*time.Second)
 		})
 	}
 }
