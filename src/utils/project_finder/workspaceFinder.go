@@ -25,13 +25,22 @@ const (
 	outsideProject     = "the workspace is outside the project"
 	unsupportedPattern = "the workspace pattern is not supported"
 	tooManyFolders     = "the workspace patterns match too many folders, so some were not searched"
+	tooManyPatterns    = "the project lists too many workspace patterns, so this one and those after it were not read"
 )
 
 const (
-	// What a workspace search may cost: one unit per byte compared or read.
+	// What a workspace search may cost: about one unit per byte compared.
 	searchBudget = 500_000_000
 	// What opening a file or folder costs, for each folder in its path.
 	openCost = 500
+	// What reading one byte of a package.json costs.
+	byteCost = 4
+	// The most workspace patterns read in a project, after expanding braces,
+	// and the most folder names in all of them.
+	maxPatterns = 10_000
+	maxSegments = 200_000
+	// The most positions in patterns tracked at once, across the folders being searched.
+	maxLiveStates = 1_000_000
 )
 
 // Folders that are never searched for workspaces.
@@ -45,6 +54,11 @@ type budget int
 func (b *budget) spend(cost int) bool {
 	*b = max(0, *b-budget(cost))
 	return *b > 0
+}
+
+// exhaust uses up the whole budget.
+func (b *budget) exhaust() {
+	*b = 0
 }
 
 // workspaceFinder finds the workspaces of a project the way its package manager does.
@@ -61,14 +75,22 @@ type workspaceFinder struct {
 	visited       map[string]bool
 	skipped       []types.SkippedFolder
 	reported      map[string]bool
+	// Patterns and their folder names read so far, and positions in them kept for the folders being searched.
+	patterns   int
+	segments   int
+	liveStates int
 }
 
 // findWorkspaces reads the workspaces matched by the patterns.
-func findWorkspaces(root *os.Root, project types.ProjectInformation, patterns []string) (map[string]types.PackageFile, []types.SkippedFolder) {
-	finder := workspaceFinder{
+func findWorkspaces(root *os.Root, project types.ProjectInformation, patterns types.WorkspacesField) (map[string]types.PackageFile, []types.SkippedFolder) {
+	return newWorkspaceFinder(root, project, searchBudget).findAll(patterns)
+}
+
+func newWorkspaceFinder(root *os.Root, project types.ProjectInformation, limit budget) *workspaceFinder {
+	finder := &workspaceFinder{
 		root:          root,
 		npm:           project.PackageManager == packageManager.NPM,
-		limit:         searchBudget,
+		limit:         limit,
 		found:         map[string]types.PackageFile{},
 		visited:       map[string]bool{".": true},
 		reported:      map[string]bool{},
@@ -79,52 +101,120 @@ func findWorkspaces(root *os.Root, project types.ProjectInformation, patterns []
 		finder.yarnV1 = bytes.Contains(lockFile, []byte("yarn lockfile v1"))
 		finder.yarnBerry = !finder.yarnV1
 	}
-	if project.PackageManager == packageManager.PNPM {
-		patterns = append(slices.Clone(patterns), "!**/bower_components/**")
+	return finder
+}
+
+// findAll reads the workspaces matched by the project's patterns.
+func (f *workspaceFinder) findAll(patterns types.WorkspacesField) (map[string]types.PackageFile, []types.SkippedFolder) {
+	if !f.excludeHidden {
+		// pnpm never searches bower_components.
+		patterns = append(slices.Clone(patterns), types.WorkspacePattern{Text: "!**/bower_components/**"})
 	}
-	finder.find(".", patterns)
-	if finder.limit == 0 {
-		finder.skip(".", tooManyFolders)
+	f.find(".", patterns)
+	if f.limit == 0 {
+		f.skip(".", tooManyFolders)
 	}
-	return finder.found, finder.skipped
+	return f.found, f.skipped
+}
+
+// listedPattern is a pattern to search, and whether it was written with a trailing "/".
+type listedPattern struct {
+	pattern pattern
+	slash   bool
+}
+
+// exclusions are the patterns starting with "!".
+type exclusions struct {
+	all []pattern
+	// Those written with a trailing "/", the only ones that exclude such a pattern without wildcards in yarn 2 and later.
+	withSlash []pattern
+	// In yarn 2 and later, those that also exclude the folders below a folder reached in a search.
+	pruning []pattern
 }
 
 // find reads the workspaces matched by patterns that are relative to folder.
-func (f *workspaceFinder) find(folder string, texts []string) {
-	included, excluded := f.parsePatterns(folder, texts)
+func (f *workspaceFinder) find(folder string, entries types.WorkspacesField) {
+	included, excluded := f.parsePatterns(folder, entries)
 
 	// Search once for all the patterns that start in the same folder.
-	var bases []string
-	byBase := map[string][]pattern{}
+	// fast-glob, used by yarn 2 and later, matches patterns without wildcards on their own.
+	type group struct {
+		base           string
+		literal, slash bool
+	}
+	var groups []group
+	byGroup := map[group][]pattern{}
 	for _, include := range included {
 		names := []string{"."}
-		for _, part := range include {
+		for _, part := range include.pattern {
 			if !part.literal {
 				break
 			}
 			names = append(names, part.text)
 		}
-		base := path.Join(names...)
-		if byBase[base] == nil {
-			bases = append(bases, base)
+		key := group{base: path.Join(names...)}
+		if f.yarnBerry && include.pattern.isLiteral() {
+			key.literal, key.slash = true, include.slash
 		}
-		byBase[base] = append(byBase[base], include)
+		if byGroup[key] == nil {
+			groups = append(groups, key)
+		}
+		byGroup[key] = append(byGroup[key], include.pattern)
 	}
-	for _, base := range bases {
-		if slices.ContainsFunc(strings.Split(base, "/"), isIgnored) {
+	// fast-glob searches every pattern with wildcards from the listing folder
+	// when one of them has a wildcard right there. Otherwise each starts where its wildcards do.
+	fromFolder := slices.ContainsFunc(byGroup[group{base: folder}], func(p pattern) bool { return !p.isLiteral() })
+	for _, key := range groups {
+		if f.limit == 0 {
+			return
+		}
+		if slices.ContainsFunc(strings.Split(key.base, "/"), isIgnored) {
 			continue
 		}
-		f.search(base, true,
-			advanceAll(start(byBase[base]), base, false, &f.limit),
-			advanceAll(start(excluded), base, f.excludeHidden, &f.limit))
+		excludedPatterns := excluded.all
+		if key.slash {
+			excludedPatterns = excluded.withSlash
+		}
+		var pruning []state
+		if !key.literal {
+			// A search prunes below the excluded folders it reaches, but not above where it starts.
+			searchFrom := key.base
+			if fromFolder {
+				searchFrom = folder
+			}
+			pruning = advanceAll(start(excluded.pruning, &f.limit), searchFrom, f.excludeHidden, &f.limit)
+			below, isBelow := strings.CutPrefix(key.base, searchFrom+"/")
+			if searchFrom == "." && key.base != "." {
+				below, isBelow = key.base, true
+			}
+			if isBelow {
+				if pruning = advanceAll(pruning, below, f.excludeHidden, &f.limit); accepts(pruning) {
+					continue
+				}
+			}
+		}
+		includedHere := advanceAll(start(byGroup[key], &f.limit), key.base, false, &f.limit)
+		excludedHere := advanceAll(start(excludedPatterns, &f.limit), key.base, f.excludeHidden, &f.limit)
+		f.search(key.base, !fromFolder, includedHere, excludedHere, pruning)
 	}
 }
 
 // search reads folder if it is a workspace, then searches the folders below it.
-// In yarn 2 and later, a pattern with a wildcard never matches the folder it starts from.
-func (f *workspaceFinder) search(folder string, isBase bool, included, excluded []state) {
+// In yarn 2 and later, a pattern with a wildcard never matches the folder its search starts from.
+func (f *workspaceFinder) search(folder string, isStart bool, included, excluded, pruning []state) {
+	// The states of each folder being searched are kept until it is done.
+	kept := len(included) + len(excluded) + len(pruning)
+	f.liveStates += kept
+	defer func() { f.liveStates -= kept }()
+	if f.liveStates > maxLiveStates {
+		f.limit.exhaust()
+	}
+	if f.limit == 0 {
+		return
+	}
+
 	matched := slices.ContainsFunc(included, func(s state) bool {
-		startsHere := isBase && f.yarnBerry && !s.pattern.isLiteral()
+		startsHere := isStart && f.yarnBerry && !s.pattern.isLiteral()
 		return s.next == len(*s.pattern) && !startsHere
 	})
 	if matched && !accepts(excluded) {
@@ -139,16 +229,20 @@ func (f *workspaceFinder) search(folder string, isBase bool, included, excluded 
 			continue
 		}
 		includedBelow := advance(included, name, false, &f.limit)
-		if len(includedBelow) == 0 {
-			continue
+		var excludedBelow, pruningBelow []state
+		if len(includedBelow) > 0 {
+			excludedBelow = advance(excluded, name, f.excludeHidden, &f.limit)
+			pruningBelow = advance(pruning, name, f.excludeHidden, &f.limit)
 		}
-		excludedBelow := advance(excluded, name, f.excludeHidden, &f.limit)
 		if f.limit == 0 {
 			return
 		}
+		if len(includedBelow) == 0 || accepts(pruningBelow) {
+			continue
+		}
 		below := path.Join(folder, name)
 		if entry.IsDir() {
-			f.search(below, false, includedBelow, excludedBelow)
+			f.search(below, false, includedBelow, excludedBelow, pruningBelow)
 		} else if entry.Type()&fs.ModeSymlink != 0 && accepts(includedBelow) && !accepts(excludedBelow) {
 			// A link can be a workspace, but searching below it might never end.
 			f.addWorkspace(below, false)
@@ -179,6 +273,9 @@ func (f *workspaceFinder) readFolder(folder string) []fs.DirEntry {
 		f.skip(folder, notAFolder)
 	default:
 		f.skip(folder, unreadableFolder)
+	}
+	if !f.limit.spend(len(entries)) {
+		return nil
 	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
 	return entries
@@ -237,19 +334,33 @@ func (f *workspaceFinder) skip(folder, reason string) {
 }
 
 // parsePatterns reads patterns that are relative to folder. Those starting with "!" are returned as excluded.
-func (f *workspaceFinder) parsePatterns(folder string, texts []string) (kept, excluded []pattern) {
-	type includedPattern struct {
-		pattern pattern
-		slash   bool
-	}
-	var included []includedPattern
-	// An exclusion ending in "/" only cancels or removes a pattern ending in "/" in npm.
+func (f *workspaceFinder) parsePatterns(folder string, entries types.WorkspacesField) (kept []listedPattern, excluded exclusions) {
+	var included []listedPattern
+	// The exclusions as listed. In npm, one ending in "/" only cancels or removes a pattern ending in "/".
 	type exclusion struct {
 		patterns []pattern
 		slash    bool
 	}
-	var exclusions []exclusion
-	for _, text := range texts {
+	var negations []exclusion
+	seen := map[types.WorkspacePattern]bool{}
+	for _, entry := range entries {
+		if f.limit == 0 {
+			return nil, exclusions{}
+		}
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		text := entry.Text
+		if f.patterns >= maxPatterns {
+			f.skip(asWritten(folder, entry), tooManyPatterns)
+			break
+		}
+		f.patterns++
+		if entry.NotText {
+			f.skip(asWritten(folder, entry), unsupportedPattern)
+			continue
+		}
 		if f.yarnV1 && strings.HasPrefix(text, "!") {
 			// Yarn 1 has no exclusions, and a pattern starting with "!" matches nothing.
 			continue
@@ -265,41 +376,54 @@ func (f *workspaceFinder) parsePatterns(folder string, texts []string) (kept, ex
 		}
 		slash := strings.HasSuffix(body, "/")
 		parsed, reason := f.parsePattern(folder, body)
+		if reason == tooManyPatterns {
+			f.skip(asWritten(folder, entry), reason)
+			break
+		}
 		if reason != "" {
 			if f.limit > 0 && (!negated || reason != outsideProject) {
-				f.skip(relativePattern(folder, text), reason)
+				f.skip(asWritten(folder, entry), reason)
 			}
 			continue
 		}
 		if negated {
-			for i, exclude := range parsed {
-				if f.yarnBerry && !slash && exclude[len(exclude)-1].literal {
-					// Yarn 2 and later do not search below a folder excluded by name.
-					parsed[i] = append(exclude, anyDepth)
-				}
+			negations = append(negations, exclusion{parsed, slash})
+			if f.npm {
+				// A pattern repeated after an exclusion can cancel it in npm.
+				clear(seen)
 			}
-			exclusions = append(exclusions, exclusion{parsed, slash})
 			continue
 		}
 		if f.npm {
 			// In npm, a pattern cancels the exclusions before it that match it.
-			exclusions = slices.DeleteFunc(exclusions, func(e exclusion) bool {
-				return (slash || !e.slash) && slices.ContainsFunc(parsed, func(p pattern) bool { return f.matchesPattern(e.patterns, p) })
+			negations = slices.DeleteFunc(negations, func(e exclusion) bool {
+				return f.limit > 0 && (slash || !e.slash) && slices.ContainsFunc(parsed, func(p pattern) bool { return f.matchesPattern(e.patterns, p) })
 			})
 		}
 		for _, include := range parsed {
-			included = append(included, includedPattern{include, slash})
+			included = append(included, listedPattern{include, slash})
 		}
 	}
-	for _, e := range exclusions {
-		excluded = append(excluded, e.patterns...)
+	for _, e := range negations {
+		excluded.all = append(excluded.all, e.patterns...)
+		if e.slash {
+			excluded.withSlash = append(excluded.withSlash, e.patterns...)
+		}
+		for _, exclude := range e.patterns {
+			if f.yarnBerry && !e.slash && exclude[len(exclude)-1].literal {
+				excluded.pruning = append(excluded.pruning, exclude)
+			}
+		}
 	}
 	for _, include := range included {
+		if f.limit == 0 {
+			return nil, exclusions{}
+		}
 		// npm drops a pattern that an exclusion matches.
-		if !f.npm || !slices.ContainsFunc(exclusions, func(e exclusion) bool {
-			return (include.slash || !e.slash) && f.matchesPattern(e.patterns, include.pattern)
+		if !f.npm || !slices.ContainsFunc(negations, func(e exclusion) bool {
+			return f.limit > 0 && (include.slash || !e.slash) && f.matchesPattern(e.patterns, include.pattern)
 		}) {
-			kept = append(kept, include.pattern)
+			kept = append(kept, include)
 		}
 	}
 	return kept, excluded
@@ -316,7 +440,7 @@ func ignoresExclusion(body string, npm bool) bool {
 
 // matchesPattern reports whether an exclusion matches a pattern read as a path, as npm does.
 func (f *workspaceFinder) matchesPattern(exclusions []pattern, candidate pattern) bool {
-	states := start(exclusions)
+	states := start(exclusions, &f.limit)
 	for _, part := range candidate {
 		states = advance(states, part.text, false, &f.limit)
 	}
@@ -334,10 +458,13 @@ func (f *workspaceFinder) parsePattern(folder, text string) (parsed []pattern, r
 	if len(text) > maxPatternLength {
 		return nil, unsupportedPattern
 	}
-	expanded, ok := expandBraces(text, &f.limit)
-	if !ok {
-		return nil, unsupportedPattern
+	// The pattern itself was already counted.
+	left := maxPatterns - f.patterns + 1
+	expanded, reason := expandBraces(text, &f.limit, &left)
+	if reason != "" {
+		return nil, reason
 	}
+	f.patterns = maxPatterns - left
 	for _, text := range expanded {
 		var current pattern
 		if folder != "." {
@@ -363,6 +490,9 @@ func (f *workspaceFinder) parsePattern(folder, text string) (parsed []pattern, r
 				current = append(current, parsedPart)
 			}
 		}
+		if f.segments += len(current); f.segments > maxSegments {
+			return nil, tooManyPatterns
+		}
 		// An empty pattern is the project itself, which is always analyzed.
 		if len(current) > 0 {
 			parsed = append(parsed, current)
@@ -371,12 +501,12 @@ func (f *workspaceFinder) parsePattern(folder, text string) (parsed []pattern, r
 	return parsed, ""
 }
 
-// relativePattern returns a workspace's pattern as seen from the project folder.
-func relativePattern(folder, text string) string {
-	if strings.HasPrefix(text, "/") {
-		return text
+// asWritten returns an entry as written, preceded by the folder of the package.json that lists it.
+func asWritten(folder string, entry types.WorkspacePattern) string {
+	if folder == "." || entry.NotText || strings.HasPrefix(entry.Text, "/") {
+		return entry.Text
 	}
-	return path.Join(folder, text)
+	return folder + "/" + entry.Text
 }
 
 func isIgnored(name string) bool {
@@ -393,7 +523,7 @@ func readPackageFile(root *os.Root, name string, limit *budget) (types.PackageFi
 	if !info.Mode().IsRegular() {
 		return packageFile, errors.New(name + " is not a file")
 	}
-	if limit != nil && !limit.spend(int(info.Size())) {
+	if limit != nil && !limit.spend(byteCost*int(info.Size())) {
 		return packageFile, errors.New(name + " is over the limit")
 	}
 	data, err := root.ReadFile(name)

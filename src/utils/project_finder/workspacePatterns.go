@@ -6,8 +6,14 @@ import (
 	"strings"
 )
 
-// The longest workspace pattern that is read.
-const maxPatternLength = 1024
+const (
+	// The longest workspace pattern that is read.
+	maxPatternLength = 1024
+	// The most positions in patterns tracked after reading one folder name.
+	maxStates = 100_000
+	// What keeping track of one position in a pattern costs.
+	stateCost = 16
+)
 
 // segment is one part of a pattern, between two slashes.
 type segment struct {
@@ -74,43 +80,57 @@ func (s segment) matches(name string, hidden bool) bool {
 }
 
 // start returns the states of the patterns before any folder name is read.
-func start(patterns []pattern) []state {
+func start(patterns []pattern, limit *budget) []state {
 	var states []state
 	for i := range patterns {
-		states = addState(states, state{pattern: &patterns[i]})
+		if states = addState(states, state{pattern: &patterns[i]}, limit); states == nil {
+			return nil
+		}
 	}
 	return states
 }
 
 // addState adds a state, and the one after it when it is at a "**", which can match nothing.
 // Each pattern's states are added in order, so a duplicate is always among the last two.
-func addState(states []state, added state) []state {
+// It returns nil once the budget or the number of states runs out.
+func addState(states []state, added state, limit *budget) []state {
+	if !limit.spend(stateCost) || len(states) >= maxStates {
+		limit.exhaust()
+		return nil
+	}
 	if !slices.Contains(states[max(0, len(states)-2):], added) {
 		states = append(states, added)
 	}
 	if added.next < len(*added.pattern) && (*added.pattern)[added.next].text == anyDepth.text {
-		return addState(states, state{pattern: added.pattern, next: added.next + 1})
+		return addState(states, state{pattern: added.pattern, next: added.next + 1}, limit)
 	}
 	return states
 }
 
-// advance returns the states after reading one folder name.
+// advance returns the states after reading one folder name, or nil once the budget runs out.
 func advance(states []state, name string, hidden bool, limit *budget) []state {
 	var result []state
 	for _, current := range states {
 		if current.next == len(*current.pattern) {
+			if !limit.spend(1) {
+				return nil
+			}
 			continue
 		}
 		expected := (*current.pattern)[current.next]
 		if !limit.spend(1 + len(expected.text)) {
 			return nil
 		}
-		if expected.text == anyDepth.text {
-			if hidden || !strings.HasPrefix(name, ".") {
-				result = addState(result, current)
+		// A "**" stays where it is, so it can match more folders.
+		next, matched := current, hidden || !strings.HasPrefix(name, ".")
+		if expected.text != anyDepth.text {
+			next.next++
+			matched = expected.matches(name, hidden)
+		}
+		if matched {
+			if result = addState(result, next, limit); result == nil {
+				return nil
 			}
-		} else if expected.matches(name, hidden) {
-			result = addState(result, state{pattern: current.pattern, next: current.next + 1})
 		}
 	}
 	return result
@@ -139,15 +159,18 @@ func acceptsAllBelow(states []state) bool {
 	})
 }
 
-// expandBraces turns "{a,b}/c" into "a/c" and "b/c".
-// It returns false if a brace has no comma or is not closed.
-func expandBraces(text string, limit *budget) ([]string, bool) {
+// expandBraces turns "{a,b}/c" into "a/c" and "b/c", and lowers left by the number of patterns made.
+// It returns the reason a pattern is not read: a brace with no comma or not closed, or too many patterns.
+func expandBraces(text string, limit *budget, left *int) ([]string, string) {
 	before, rest, found := strings.Cut(text, "{")
 	if !limit.spend(1 + len(text)) {
-		return nil, false
+		return nil, tooManyFolders
 	}
 	if !found {
-		return []string{text}, true
+		if *left--; *left < 0 {
+			return nil, tooManyPatterns
+		}
+		return []string{text}, ""
 	}
 	var choices []string
 	depth, from := 0, 0
@@ -162,18 +185,18 @@ func expandBraces(text string, limit *budget) ([]string, bool) {
 			from = i + 1
 		case char == '}':
 			if len(choices) == 0 {
-				return nil, false
+				return nil, unsupportedPattern
 			}
 			var result []string
 			for _, choice := range append(choices, rest[from:i]) {
-				expanded, ok := expandBraces(before+choice+rest[i+1:], limit)
-				if !ok {
-					return nil, false
+				expanded, reason := expandBraces(before+choice+rest[i+1:], limit, left)
+				if reason != "" {
+					return nil, reason
 				}
 				result = append(result, expanded...)
 			}
-			return result, true
+			return result, ""
 		}
 	}
-	return nil, false
+	return nil, unsupportedPattern
 }

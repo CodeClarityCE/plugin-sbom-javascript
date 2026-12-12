@@ -40,11 +40,14 @@ func ReadPackageFiles(directory string) (projectInformation types.ProjectInforma
 		return project, err
 	}
 
-	// pnpm lists workspaces in pnpm-workspace.yaml, not package.json.
-	if project.PackageManager == packageManager.PNPM && len(packageFile.WorkSpaces) == 0 {
-		packageFile.WorkSpaces, err = readPnpmWorkspacePatterns(projectRoot)
+	// pnpm reads its workspaces from pnpm-workspace.yaml only, when the file exists.
+	if project.PackageManager == packageManager.PNPM {
+		patterns, found, err := readPnpmWorkspacePatterns(projectRoot)
 		if err != nil {
 			return project, err
+		}
+		if found {
+			packageFile.WorkSpaces = patterns
 		}
 	}
 
@@ -54,22 +57,46 @@ func ReadPackageFiles(directory string) (projectInformation types.ProjectInforma
 	return project, nil
 }
 
-// readPnpmWorkspacePatterns reads the package patterns in pnpm-workspace.yaml.
-func readPnpmWorkspacePatterns(root *os.Root) ([]string, error) {
+// readPnpmWorkspacePatterns reads the package patterns in pnpm-workspace.yaml, and whether the file exists.
+// Entries that are not strings are kept, to be reported.
+func readPnpmWorkspacePatterns(root *os.Root) (types.WorkspacesField, bool, error) {
 	data, err := root.ReadFile("pnpm-workspace.yaml")
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
+	// A node keeps aliases as they are written, so they are never expanded.
 	var manifest struct {
-		Packages []string `yaml:"packages"`
+		Packages yaml.Node `yaml:"packages"`
 	}
 	if err := yaml.Unmarshal(data, &manifest); err != nil {
-		return nil, fmt.Errorf("parsing pnpm-workspace.yaml: %w", err)
+		return nil, true, fmt.Errorf("parsing pnpm-workspace.yaml: %w", err)
 	}
-	return manifest.Packages, nil
+	entries := []*yaml.Node{&manifest.Packages}
+	switch manifest.Packages.Kind {
+	case 0:
+		return nil, true, nil
+	case yaml.SequenceNode:
+		entries = manifest.Packages.Content
+	}
+	var patterns types.WorkspacesField
+	for _, entry := range entries {
+		switch {
+		case entry.Kind == yaml.ScalarNode && entry.Tag == "!!str":
+			patterns = append(patterns, types.WorkspacePattern{Text: entry.Value})
+		case entry.Kind == yaml.ScalarNode:
+			patterns = append(patterns, types.NotTextPattern(entry.Value))
+		case entry.Kind == yaml.AliasNode:
+			patterns = append(patterns, types.NotTextPattern("*"+entry.Value))
+		case entry.Kind == yaml.SequenceNode:
+			patterns = append(patterns, types.NotTextPattern("[...]"))
+		default:
+			patterns = append(patterns, types.NotTextPattern("{...}"))
+		}
+	}
+	return patterns, true, nil
 }
 
 // findProject finds the package.json and lock file in directory.

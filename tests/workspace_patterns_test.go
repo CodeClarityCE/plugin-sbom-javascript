@@ -5,8 +5,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ const (
 	manifestUnreadable = "package.json could not be read"
 	outsideProject     = "the workspace is outside the project"
 	patternUnsupported = "the workspace pattern is not supported"
+	tooManyPatterns    = "the project lists too many workspace patterns, so this one and those after it were not read"
 )
 
 // project writes files into a new folder. A body starting with "-> " makes a symbolic link.
@@ -86,9 +89,13 @@ func TestWorkspacePatterns(t *testing.T) {
 		{"star alone", nil, []string{"*"}, []string{"apps", "docs"}},
 		{"exclude one folder", []string{npm, pnpm}, []string{"packages/**", "!packages/b"}, []string{"packages/a", "packages/a/nested", "packages/b/test/fixture"}},
 		{"yarn berry excludes the folders below a name", []string{berry}, []string{"packages/**", "!packages/b"}, []string{"packages/a", "packages/a/nested"}},
+		{"yarn berry prunes only below where a search starts", []string{berry}, []string{"packages/*", "!packages/b", "packages/b/test/fixture", "packages/a/*"}, []string{"packages/a", "packages/a/nested", "packages/b/test/fixture"}},
+		{"yarn berry prunes from the project folder", []string{berry}, []string{"**/fixture", "!packages/b"}, []string{}},
+		{"yarn berry: a trailing / keeps a pattern without wildcards", []string{berry}, []string{"packages/b/", "!packages/b", "docs", "!docs/"}, []string{"packages/b"}},
 		{"yarn berry excludes one folder for a wildcard", []string{berry}, []string{"packages/**", "!packages/?"}, []string{"packages/a/nested", "packages/b/test/fixture"}},
 		{"exclude a folder and those below", []string{npm, berry, pnpm}, []string{"packages/**", "!packages/b/**"}, []string{"packages/a", "packages/a/nested"}},
-		{"yarn berry: a wildcard never matches where it starts", []string{berry}, []string{"apps/**", "*/web"}, []string{"apps/web", "apps/web-e2e"}},
+		{"yarn berry: a wildcard never matches where it starts", []string{berry}, []string{"apps/**", "q/*"}, []string{"apps/web", "apps/web-e2e"}},
+		{"yarn berry: unless a pattern starts in the project folder", []string{berry}, []string{"apps/**", "*/web"}, []string{"apps", "apps/web", "apps/web-e2e"}},
 		{"any depth includes the folder", []string{npm, yarn1, pnpm}, []string{"apps/**"}, []string{"apps", "apps/web", "apps/web-e2e"}},
 		{"yarn classic has no exclusions", []string{yarn1}, []string{"packages/*", "!packages/b"}, []string{"packages/a", "packages/b"}},
 		{"exclude any depth", []string{npm, berry, pnpm}, []string{"packages/**", "!**/test/**"}, []string{"packages/a", "packages/a/nested", "packages/b"}},
@@ -96,6 +103,7 @@ func TestWorkspacePatterns(t *testing.T) {
 		{"pnpm exclusions do not match hidden folders", []string{pnpm}, []string{".config/*", "!*/tool"}, []string{".config/tool"}},
 		{"exclusion first", []string{berry, pnpm}, []string{"!packages/b", "packages/*"}, []string{"packages/a"}},
 		{"npm lets a later pattern win", []string{npm}, []string{"packages/*", "!packages/b", "packages/b"}, []string{"packages/a", "packages/b"}},
+		{"npm lets a repeated pattern win", []string{npm}, []string{"packages/b", "!packages/b", "packages/b"}, []string{"packages/b"}},
 		{"npm drops a leading /", []string{npm}, []string{"/packages/*"}, []string{"packages/a", "packages/b"}},
 	}
 	for _, test := range tests {
@@ -207,7 +215,7 @@ func TestWorkspacesOutsideTheProjectAreNotRead(t *testing.T) {
 			require.Len(t, skipped, 1)
 			assert.NotContains(t, skipped[0].Path, root)
 			if !strings.HasPrefix(pattern, "packages/*") && !strings.HasPrefix(pattern, "packages/link") {
-				assert.Equal(t, types.SkippedFolder{Path: filepath.Clean(pattern), Reason: outsideProject}, skipped[0])
+				assert.Equal(t, types.SkippedFolder{Path: pattern, Reason: outsideProject}, skipped[0])
 			}
 		})
 	}
@@ -273,38 +281,176 @@ func TestSkippedWorkspacesAreInAFixedOrder(t *testing.T) {
 	}
 }
 
-func TestHostilePatternsEndQuickly(t *testing.T) {
-	deep := strings.Repeat("a/", 60) + "a"
-	links := map[string]string{"yarn.lock": berryLock}
+// cost is what finding a project's workspaces used.
+type cost struct {
+	peakHeap  uint64
+	allocated uint64
+	cpu       time.Duration
+}
+
+// measure runs the finder on root and samples the heap while it runs.
+func measure(t *testing.T, root string) (cost, []types.SkippedFolder) {
+	t.Helper()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	cpuBefore := cpuTime(t)
+
+	done := make(chan struct{})
+	peak := make(chan uint64)
+	go func() {
+		var highest uint64
+		var stats runtime.MemStats
+		for {
+			runtime.ReadMemStats(&stats)
+			highest = max(highest, stats.HeapAlloc)
+			select {
+			case <-done:
+				peak <- highest
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+	}()
+	information, err := project_finder.ReadPackageFiles(root)
+	close(done)
+	require.NoError(t, err)
+
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	return cost{
+		peakHeap:  max(<-peak, after.HeapAlloc) - min(before.HeapAlloc, after.HeapAlloc),
+		allocated: after.TotalAlloc - before.TotalAlloc,
+		cpu:       cpuTime(t) - cpuBefore,
+	}, information.SkippedFolders
+}
+
+// cpuTime is the processor time this process has used, which machine load does not change much.
+func cpuTime(t *testing.T) time.Duration {
+	t.Helper()
+	var usage syscall.Rusage
+	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &usage))
+	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
+}
+
+func repeated(count int, format string) []string {
+	patterns := make([]string, count)
+	for i := range patterns {
+		patterns[i] = fmt.Sprintf(format, i)
+	}
+	return patterns
+}
+
+func TestHostilePatternsHaveBoundedCost(t *testing.T) {
+	deep := strings.Repeat("a/", 49) + "a"
+	links := map[string]string{}
 	for i := range 10 {
 		links[fmt.Sprintf("l%d", i)] = "-> ."
 	}
-	many := make([]string, 20000)
-	for i := range many {
-		many[i] = fmt.Sprintf("**/a/**/a/**/x%d/**", i)
+	tests := []struct {
+		name     string
+		lock     string
+		patterns []string
+	}{
+		{"200,000 times **", "package-lock.json", repeated(200_000, "**")},
+		{"200,000 different **", "package-lock.json", repeated(200_000, "**/x%d/**")},
+		{"repeated **", "yarn.lock", []string{strings.Repeat("**/a/", 200) + "b"}},
+		{"repeated *", "yarn.lock", []string{strings.Repeat("*a", 200) + "b/" + strings.Repeat("*/", 200)}},
+		{"braces", "yarn.lock", []string{strings.Repeat("{a,b}/", 40) + "*", strings.Repeat("{a,", 300) + strings.Repeat("}", 300)}},
+		{"links to itself", "yarn.lock", []string{"*", strings.Repeat("*/", 50), "l0/l1/l2/**"}},
+		{"many exclusions, then patterns, yarn", "yarn.lock", slices.Concat(repeated(100_000, "!a%d"), repeated(100_000, "b%d"))},
+		{"many exclusions, then patterns, npm", "package-lock.json", slices.Concat(repeated(50_000, "!a%d"), repeated(50_000, "b%d"))},
+		{"many patterns, then exclusions, npm", "package-lock.json", slices.Concat(repeated(50_000, "b%d"), repeated(50_000, "!a%d"))},
+		{"many deep exclusions", "package-lock.json", append(repeated(20_000, "!**/a/**/a/**/x%d/**"), "**")},
+		{"long patterns", "package-lock.json", repeated(10_000, strings.Repeat("**/a/", 200)+"x%d")},
 	}
-	tests := map[string][]string{
-		"repeated **":       {strings.Repeat("**/a/", 200) + "b"},
-		"repeated *":        {strings.Repeat("*a", 200) + "b/" + strings.Repeat("*/", 200)},
-		"braces":            {strings.Repeat("{a,a}", 200), strings.Repeat("{a,", 300) + strings.Repeat("}", 300)},
-		"links to itself":   {"*", strings.Repeat("*/", 50), "l0/l1/l2/**"},
-		"thousands":         many,
-		"excluded":          append([]string{"**"}, "!"+strings.Repeat("**/a/", 200)+"b"),
-		"thousands of both": append(slices.Clone(many), "!"+strings.Join(many[:10], "\", \"!")),
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			files := withPackages(maps.Clone(links), deep)
+			files[test.lock] = map[string]string{"yarn.lock": berryLock, "package-lock.json": npmLock}[test.lock]
+			files["package.json"] = workspaces(test.patterns...)
+			used, _ := measure(t, project(t, files))
+			t.Logf("peak heap %d MB, allocated %d MB, cpu %v", used.peakHeap>>20, used.allocated>>20, used.cpu)
+			assert.Less(t, used.peakHeap, uint64(96<<20))
+			assert.Less(t, used.allocated, uint64(1<<30))
+			assert.Less(t, used.cpu, 20*time.Second)
+		})
 	}
-	for name, patterns := range tests {
-		for manager, lock := range map[string]string{"yarn.lock": berryLock, "package-lock.json": npmLock} {
-			t.Run(name+"/"+manager, func(t *testing.T) {
-				files := withPackages(maps.Clone(links), deep)
-				delete(files, "yarn.lock")
-				files[manager] = lock
-				files["package.json"] = workspaces(patterns...)
-				root := project(t, files)
-				start := time.Now()
-				_, err := project_finder.ReadPackageFiles(root)
-				assert.NoError(t, err)
-				assert.Less(t, time.Since(start), 20*time.Second)
-			})
-		}
+}
+
+func TestTooManyPatternsAreReported(t *testing.T) {
+	patterns := slices.Concat([]string{"p/*", "p/*"}, repeated(20_000, "x%d"))
+	_, skipped := measure(t, project(t, withPackages(map[string]string{
+		"package.json":      workspaces(patterns...),
+		"package-lock.json": npmLock,
+	}, "p/a")))
+	assert.Contains(t, skipped, types.SkippedFolder{Path: "x9999", Reason: tooManyPatterns})
+}
+
+func TestPnpmReadsOnlyItsWorkspaceFile(t *testing.T) {
+	files := withPackages(map[string]string{
+		"package.json":        `{"name": "root", "workspaces": ["x/*"]}`,
+		"pnpm-lock.yaml":      pnpmLock,
+		"pnpm-workspace.yaml": "packages:\n  - 'p/*'\n",
+	}, "p/a", "x/a")
+	names, _ := find(t, project(t, files))
+	assert.Equal(t, []string{"p/a"}, names)
+
+	files["pnpm-workspace.yaml"] = "catalog: {}\n"
+	names, _ = find(t, project(t, files))
+	assert.Empty(t, names)
+
+	delete(files, "pnpm-workspace.yaml")
+	names, _ = find(t, project(t, files))
+	assert.Equal(t, []string{"x/a"}, names)
+}
+
+func TestEntriesThatAreNotTextAreReported(t *testing.T) {
+	names, skipped := find(t, project(t, withPackages(map[string]string{
+		"package.json":      `{"name": "root", "workspaces": ["p/*", 1, {"a": [1, 2]}, null]}`,
+		"package-lock.json": npmLock,
+	}, "p/a", "1")))
+	assert.Equal(t, []string{"p/a"}, names)
+	assert.Equal(t, []types.SkippedFolder{
+		{Path: "1", Reason: patternUnsupported},
+		{Path: `{"a":[1,2]}`, Reason: patternUnsupported},
+		{Path: "null", Reason: patternUnsupported},
+	}, skipped)
+
+	for yaml, want := range map[string][]types.SkippedFolder{
+		"packages:\n  - 1\n  - 'p/*'\n  - {a: b}\n": {{Path: "1", Reason: patternUnsupported}, {Path: "{...}", Reason: patternUnsupported}},
+		"packages:\n  a: b\n":                       {{Path: "{...}", Reason: patternUnsupported}},
+	} {
+		root := project(t, withPackages(map[string]string{
+			"package.json":        `{"name": "root"}`,
+			"pnpm-lock.yaml":      pnpmLock,
+			"pnpm-workspace.yaml": yaml,
+		}, "p/a", "1"))
+		_, skipped := find(t, root)
+		assert.Equal(t, want, skipped, yaml)
 	}
+}
+
+func TestSkippedPatternsAreShownAsWritten(t *testing.T) {
+	_, skipped := find(t, project(t, map[string]string{
+		"package.json": workspaces("p/**/../a", "**/..", "./../x/", "p/{a"),
+		"yarn.lock":    yarnLock,
+	}))
+	assert.Equal(t, []types.SkippedFolder{
+		{Path: "p/**/../a", Reason: patternUnsupported},
+		{Path: "**/..", Reason: patternUnsupported},
+		{Path: "./../x/", Reason: outsideProject},
+		{Path: "p/{a", Reason: patternUnsupported},
+	}, skipped)
+}
+
+func TestYarnBerrySearchesFromTheProjectWhenAPatternDoes(t *testing.T) {
+	files := withPackages(map[string]string{"yarn.lock": berryLock}, "p", "p/a", "q/c")
+	files["package.json"] = workspaces("p/**")
+	names, _ := find(t, project(t, files))
+	assert.Equal(t, []string{"p/a"}, names)
+
+	files["package.json"] = workspaces("*/c", "p/**")
+	names, _ = find(t, project(t, files))
+	assert.Equal(t, []string{"p", "p/a", "q/c"}, names)
 }
