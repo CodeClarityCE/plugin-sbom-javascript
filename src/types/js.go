@@ -39,8 +39,6 @@ type PackageFile struct {
 	DevDependencies      map[string]string `json:"devDependencies,omitempty"`
 	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
 	PeerDependencies     map[string]string `json:"peerDependencies,omitempty"`
-	BundleDependencies   []string          `json:"bundleDependencies,omitempty"`
-	BundledDependencies  []string          `json:"bundledDependencies,omitempty"`
 	WorkSpaces           WorkspacesField   `json:"workspaces"`
 }
 
