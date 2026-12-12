@@ -31,8 +31,6 @@ type NPMLockFileV2PackageData struct {
 	Requires             map[string]string `json:"requires,omitempty"`
 	Dependencies         map[string]string `json:"dependencies,omitempty"`
 	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
-	BundleDependencies   []string          `json:"bundleDependencies,omitempty"`
-	BundledDependencies  []string          `json:"bundledDependencies,omitempty"`
 	PeerDependencies     map[string]string `json:"peerDependencies,omitempty"`
 	Optional             bool              `json:"optional,omitempty"`
 	InBundle             bool              `json:"inBundle,omitempty"`

@@ -1,33 +1,73 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js/packageManager"
 	boilerplates "github.com/CodeClarityCE/utility-boilerplates"
 )
 
-// WorkspacesField accepts the npm/yarn `workspaces` key in either supported
-// shape: an array of path globs (`["packages/*"]`) or the object form
-// (`{"packages": ["packages/*"], "nohoist": [...]}`). The previous `[]string`
-// type failed to unmarshal the object form, rejecting whole monorepos.
-type WorkspacesField []string
+// WorkspacePattern is one entry of a project's workspace list.
+type WorkspacePattern struct {
+	Text string
+	// NotText is true for an entry that is not a string; Text then shows it as written.
+	NotText bool
+}
+
+// WorkspacesField is the npm/yarn `workspaces` key: a list of patterns (`["packages/*"]`)
+// or the object form (`{"packages": ["packages/*"], "nohoist": [...]}`).
+type WorkspacesField []WorkspacePattern
+
+// WorkspacePatterns makes a workspace list from patterns.
+func WorkspacePatterns(texts ...string) WorkspacesField {
+	list := make(WorkspacesField, len(texts))
+	for i, text := range texts {
+		list[i] = WorkspacePattern{Text: text}
+	}
+	return list
+}
+
+// The longest shown text of a workspace entry that is not a string.
+const maxShownLength = 100
+
+// NotTextPattern makes an entry for a value that is not a string, shown in short.
+func NotTextPattern(shown string) WorkspacePattern {
+	if len(shown) > maxShownLength {
+		shown = shown[:maxShownLength] + "..."
+	}
+	return WorkspacePattern{Text: shown, NotText: true}
+}
 
 func (w *WorkspacesField) UnmarshalJSON(data []byte) error {
-	var arr []string
-	if err := json.Unmarshal(data, &arr); err == nil {
-		*w = arr
-		return nil
-	}
-	var obj struct {
-		Packages []string `json:"packages"`
-	}
-	if err := json.Unmarshal(data, &obj); err == nil {
-		*w = obj.Packages
-		return nil
-	}
-	// Unknown shape — treat as no workspaces rather than failing the whole parse.
 	*w = nil
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		var object struct {
+			Packages json.RawMessage `json:"packages"`
+		}
+		if json.Unmarshal(data, &object) != nil {
+			// Neither a list nor an object: one entry to report.
+			entries = []json.RawMessage{data}
+		} else if object.Packages != nil && json.Unmarshal(object.Packages, &entries) != nil {
+			entries = []json.RawMessage{object.Packages}
+		}
+	}
+	for _, entry := range entries {
+		var text string
+		if json.Unmarshal(entry, &text) == nil && string(entry) != "null" {
+			*w = append(*w, WorkspacePattern{Text: text})
+			continue
+		}
+		var compact bytes.Buffer
+		if json.Compact(&compact, entry) != nil {
+			compact.Write(entry)
+		}
+		*w = append(*w, NotTextPattern(compact.String()))
+	}
 	return nil
 }
 
@@ -39,8 +79,6 @@ type PackageFile struct {
 	DevDependencies      map[string]string `json:"devDependencies,omitempty"`
 	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
 	PeerDependencies     map[string]string `json:"peerDependencies,omitempty"`
-	BundleDependencies   []string          `json:"bundleDependencies,omitempty"`
-	BundledDependencies  []string          `json:"bundledDependencies,omitempty"`
 	WorkSpaces           WorkspacesField   `json:"workspaces"`
 }
 
