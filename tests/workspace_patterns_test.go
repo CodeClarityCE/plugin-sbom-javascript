@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"syscall"
@@ -290,24 +291,28 @@ type cost struct {
 	cpu       time.Duration
 }
 
-// measure runs the finder on root and samples the heap while it runs.
+// measure runs the finder on root and samples the memory in use while it runs.
 func measure(t *testing.T, root string) (cost, []types.SkippedFolder) {
 	t.Helper()
-	// Collect often, so the peak follows memory in use rather than garbage left by earlier tests.
+	// Collect often and sample the heap found live by each collection, so garbage is not counted.
 	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	runtime.GC()
-	var before runtime.MemStats
-	runtime.ReadMemStats(&before)
+	live := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(live)
+	before := live[0].Value.Uint64()
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	allocatedBefore := stats.TotalAlloc
 	cpuBefore := cpuTime(t)
 
 	done := make(chan struct{})
 	peak := make(chan uint64)
 	go func() {
-		var highest uint64
-		var stats runtime.MemStats
+		highest := before
+		sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
 		for {
-			runtime.ReadMemStats(&stats)
-			highest = max(highest, stats.HeapAlloc)
+			metrics.Read(sample)
+			highest = max(highest, sample[0].Value.Uint64())
 			select {
 			case <-done:
 				peak <- highest
@@ -320,11 +325,10 @@ func measure(t *testing.T, root string) (cost, []types.SkippedFolder) {
 	close(done)
 	require.NoError(t, err)
 
-	var after runtime.MemStats
-	runtime.ReadMemStats(&after)
+	runtime.ReadMemStats(&stats)
 	return cost{
-		peakHeap:  max(<-peak, after.HeapAlloc) - min(before.HeapAlloc, after.HeapAlloc),
-		allocated: after.TotalAlloc - before.TotalAlloc,
+		peakHeap:  <-peak - before,
+		allocated: stats.TotalAlloc - allocatedBefore,
 		cpu:       cpuTime(t) - cpuBefore,
 	}, information.SkippedFolders
 }
@@ -388,7 +392,7 @@ func TestHostilePatternsHaveBoundedCost(t *testing.T) {
 			files["package.json"] = workspaces(test.patterns...)
 			used, _ := measure(t, project(t, files))
 			t.Logf("peak heap %d MB, allocated %d MB, cpu %v", used.peakHeap>>20, used.allocated>>20, used.cpu)
-			assert.Less(t, used.peakHeap, uint64(96<<20))
+			assert.Less(t, used.peakHeap, uint64(64<<20))
 			assert.Less(t, used.allocated, uint64(1<<30))
 			assert.Less(t, used.cpu, 20*time.Second)
 		})
