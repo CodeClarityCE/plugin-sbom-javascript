@@ -68,7 +68,8 @@ func generate_output(start time.Time, workSpaceData map[string]sbom.WorkSpace, p
 	formattedStart, formattedEnd, delta := output_generator.GetAnalysisTiming(start)
 
 	output := sbom.Output{
-		WorkSpaces: workSpaceData,
+		WorkSpaces:     workSpaceData,
+		SkippedFolders: projectInformation.SkippedFolders,
 		AnalysisInfo: sbom.AnalysisInfo{
 			Paths: sbom.Paths{
 				Lockfile:             projectInformation.LockFile,
