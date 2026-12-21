@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/CodeClarityCE/plugin-sbom-javascript/src/types"
 	packageManager "github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js/packageManager"
+	"github.com/CodeClarityCE/plugin-sbom-javascript/src/utils/file"
 )
 
 // The reasons shown for a workspace that is not analyzed.
@@ -74,6 +76,9 @@ type workspaceFinder struct {
 	// Whether a wildcard in an exclusion matches a name starting with a dot. Not in pnpm.
 	excludeHidden bool
 	limit         budget
+	// The bytes of workspace package.json files read so far, and the most read in all.
+	manifestBytes int64
+	manifestLimit int64
 	found         map[string]types.PackageFile
 	visited       map[string]bool
 	skipped       []types.SkippedFolder
@@ -101,6 +106,7 @@ func newWorkspaceFinder(root *os.Root, project types.ProjectInformation, limit b
 		root:          root,
 		npm:           project.PackageManager == packageManager.NPM,
 		limit:         limit,
+		manifestLimit: file.WorkspacePackageFilesLimit,
 		found:         map[string]types.PackageFile{},
 		visited:       map[string]bool{".": true},
 		reported:      map[string]bool{},
@@ -108,8 +114,7 @@ func newWorkspaceFinder(root *os.Root, project types.ProjectInformation, limit b
 		excludeHidden: project.PackageManager != packageManager.PNPM,
 	}
 	if project.PackageManager == packageManager.YARN {
-		lockFile, _ := root.ReadFile("yarn.lock")
-		finder.yarnV1 = bytes.Contains(lockFile, []byte("yarn lockfile v1"))
+		finder.yarnV1 = bytes.Contains(readHead(root, "yarn.lock"), []byte("yarn lockfile v1"))
 		finder.yarnBerry = !finder.yarnV1
 	}
 	return finder
@@ -306,7 +311,13 @@ func (f *workspaceFinder) addWorkspace(folder string, isFolder bool) {
 		return
 	}
 	f.visited[folder] = true
-	manifest, err := readPackageFile(f.root, path.Join(folder, "package.json"), &f.limit)
+	if f.manifestBytes >= f.manifestLimit {
+		f.skip(folder, manifestsTooLarge(f.manifestLimit))
+		return
+	}
+	manifest, size, err := readPackageFile(f.root, path.Join(folder, "package.json"), &f.limit)
+	f.manifestBytes += size
+	var tooLarge *file.TooLargeError
 	switch {
 	case f.limit == 0, errors.Is(err, fs.ErrNotExist):
 		return
@@ -315,8 +326,15 @@ func (f *workspaceFinder) addWorkspace(folder string, isFolder bool) {
 			f.skip(folder, notAFolder)
 		}
 		return
+	case errors.As(err, &tooLarge):
+		f.skip(folder, "its package.json is over the "+file.FormatSize(tooLarge.Limit)+" limit")
+		return
 	case err != nil:
 		f.skip(folder, unreadableManifest)
+		return
+	}
+	if f.manifestBytes > f.manifestLimit {
+		f.skip(folder, manifestsTooLarge(f.manifestLimit))
 		return
 	}
 	f.found[folder] = manifest
@@ -540,22 +558,45 @@ func isIgnored(name string) bool {
 }
 
 // readPackageFile reads a package.json inside the project, which may start with a byte order mark.
-func readPackageFile(root *os.Root, name string, limit *budget) (types.PackageFile, error) {
+// It also returns the number of bytes read.
+func readPackageFile(root *os.Root, name string, limit *budget) (types.PackageFile, int64, error) {
 	var packageFile types.PackageFile
 	info, err := root.Stat(name)
 	if err != nil {
-		return packageFile, err
+		return packageFile, 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return packageFile, errors.New(name + " is not a file")
+		return packageFile, 0, errors.New(name + " is not a file")
 	}
 	if limit != nil && !limit.spend(byteCost*int(info.Size())) {
-		return packageFile, errors.New(name + " is over the limit")
+		return packageFile, 0, errors.New(name + " is over the limit")
 	}
-	data, err := root.ReadFile(name)
+	opened, err := root.Open(name)
 	if err != nil {
-		return packageFile, err
+		return packageFile, 0, err
+	}
+	defer opened.Close()
+	data, err := file.ReadLimited(opened, name, file.PackageFileLimit)
+	if err != nil {
+		return packageFile, 0, err
 	}
 	err = json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &packageFile)
-	return packageFile, err
+	return packageFile, int64(len(data)), err
+}
+
+// manifestsTooLarge is the reason a workspace is skipped once the package.json files read reach limit bytes.
+func manifestsTooLarge(limit int64) string {
+	return "the workspace package.json files are over the " + file.FormatSize(limit) + " limit in total, so this one was not analyzed"
+}
+
+// readHead returns the start of a file, where yarn writes its lockfile version.
+func readHead(root *os.Root, name string) []byte {
+	opened, err := root.Open(name)
+	if err != nil {
+		return nil
+	}
+	defer opened.Close()
+	head := make([]byte, 1024)
+	n, _ := io.ReadFull(opened, head)
+	return head[:n]
 }

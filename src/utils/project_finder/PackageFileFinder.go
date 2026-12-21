@@ -11,6 +11,7 @@ import (
 
 	"github.com/CodeClarityCE/plugin-sbom-javascript/src/types"
 	packageManager "github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js/packageManager"
+	"github.com/CodeClarityCE/plugin-sbom-javascript/src/utils/file"
 )
 
 func ReadPackageFiles(directory string) (projectInformation types.ProjectInformation, err error) {
@@ -35,7 +36,7 @@ func ReadPackageFiles(directory string) (projectInformation types.ProjectInforma
 	}
 	defer projectRoot.Close()
 
-	packageFile, err := readPackageFile(projectRoot, "package.json", nil)
+	packageFile, _, err := readPackageFile(projectRoot, "package.json", nil)
 	if err != nil {
 		return project, err
 	}
@@ -60,10 +61,15 @@ func ReadPackageFiles(directory string) (projectInformation types.ProjectInforma
 // readPnpmWorkspacePatterns reads the package patterns in pnpm-workspace.yaml, and whether the file exists.
 // Entries that are not strings are kept, to be reported.
 func readPnpmWorkspacePatterns(root *os.Root) (types.WorkspacesField, bool, error) {
-	data, err := root.ReadFile("pnpm-workspace.yaml")
+	opened, err := root.Open("pnpm-workspace.yaml")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
+	if err != nil {
+		return nil, true, err
+	}
+	defer opened.Close()
+	data, err := file.ReadLimited(opened, "pnpm-workspace.yaml", file.PnpmWorkspaceLimit)
 	if err != nil {
 		return nil, true, err
 	}

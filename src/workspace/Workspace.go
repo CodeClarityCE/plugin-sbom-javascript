@@ -15,7 +15,8 @@ func Build(lockFile types.LockFileInformation, projectInformation types.ProjectI
 	packageFile := projectInformation.PackageFileData
 	results := map[string]sbomTypes.WorkSpace{}
 
-	results[properties.DEFAULT_WORKSPACE_CHARACTER] = buildWorkspace(lockFile, packageFile, properties.DEFAULT_WORKSPACE_CHARACTER)
+	// The root keeps every lockfile package, so none goes unanalyzed.
+	results[properties.DEFAULT_WORKSPACE_CHARACTER] = buildWorkspace(lockFile, packageFile, properties.DEFAULT_WORKSPACE_CHARACTER, false)
 
 	// If no workspaces then return
 	if len(packageFile.WorkSpaces) == 0 {
@@ -25,41 +26,17 @@ func Build(lockFile types.LockFileInformation, projectInformation types.ProjectI
 	// Build graph for each workspace
 	for name := range projectInformation.WorkSpacesPackageFileData {
 		workspacePackageFile := projectInformation.WorkSpacesPackageFileData[name]
-		results[name] = buildWorkspace(lockFile, workspacePackageFile, name)
+		results[name] = buildWorkspace(lockFile, workspacePackageFile, name, true)
 	}
 	return results
 }
 
-func buildWorkspace(lockFile types.LockFileInformation, packageFile types.PackageFile, workspacePath string) sbomTypes.WorkSpace {
-	// Init workspace structure
+// buildWorkspace builds one workspace's graph. With onlyReached it keeps just the
+// packages its own dependencies reach, so memory does not grow with every workspace.
+func buildWorkspace(lockFile types.LockFileInformation, packageFile types.PackageFile, workspacePath string, onlyReached bool) sbomTypes.WorkSpace {
 	workspace := sbomTypes.WorkSpace{
 		Dependencies: make(map[string]map[string]sbomTypes.Versions),
 		Start:        sbomTypes.Start{},
-	}
-
-	// Fill the information in workspace.Dependencies
-	for dependency_name, dependency := range lockFile.Dependencies {
-		for version, versionInfo := range dependency {
-			resolvedFilePackage := sbomTypes.Versions{
-				Key:          dependency_name + properties.VERSION_SEPERATOR + version,
-				Requires:     versionInfo.Requires,
-				Dependencies: versionInfo.Dependencies,
-				Optional:     versionInfo.Optional, // Already present in NPM but not YARN
-				Bundled:      versionInfo.Bundled,  // Already present in NPM but not YARN
-				Dev:          versionInfo.Dev,      // Already present in NPM but not YARN
-				Prod:         false,                // will be filled later
-				Direct:       false,                // will be filled later
-				Transitive:   false,                // will be filled later
-			}
-
-			if _, ok := workspace.Dependencies[dependency_name]; !ok {
-				workspace.Dependencies[dependency_name] = map[string]sbomTypes.Versions{
-					version: resolvedFilePackage,
-				}
-			} else {
-				workspace.Dependencies[dependency_name][version] = resolvedFilePackage
-			}
-		}
 	}
 
 	workspace.Start.DevDependencies = startDependencies(lockFile, workspacePath, packageFile.DevDependencies)
@@ -69,6 +46,24 @@ func buildWorkspace(lockFile types.LockFileInformation, packageFile types.Packag
 	sortStartDependencies(workspace.Start.Dependencies)
 	sortStartDependencies(workspace.Start.DevDependencies)
 
+	if onlyReached {
+		for name, versions := range reachedPackages(lockFile, workspace.Start) {
+			workspace.Dependencies[name] = make(map[string]sbomTypes.Versions, len(versions))
+			for version := range versions {
+				if info, ok := lockFile.Dependencies[name][version]; ok {
+					workspace.Dependencies[name][version] = newVersions(name, version, info)
+				}
+			}
+		}
+	} else {
+		for name, versions := range lockFile.Dependencies {
+			workspace.Dependencies[name] = make(map[string]sbomTypes.Versions, len(versions))
+			for version, info := range versions {
+				workspace.Dependencies[name][version] = newVersions(name, version, info)
+			}
+		}
+	}
+
 	workspace = tagDevDependencies(workspace)
 	if lockFile.DevFlags {
 		workspace = applyLockfileDevFlags(lockFile, workspace)
@@ -76,6 +71,45 @@ func buildWorkspace(lockFile types.LockFileInformation, packageFile types.Packag
 	workspace = fillImportPaths(workspace)
 
 	return workspace
+}
+
+// newVersions starts a workspace entry from a lockfile package; the tags are filled later.
+func newVersions(name, version string, info types.Versions) sbomTypes.Versions {
+	return sbomTypes.Versions{
+		Key:          name + properties.VERSION_SEPERATOR + version,
+		Requires:     info.Requires,
+		Dependencies: info.Dependencies,
+		Optional:     info.Optional,
+		Bundled:      info.Bundled,
+		Dev:          info.Dev,
+	}
+}
+
+// reachedPackages lists the lockfile names and versions reachable from the starts.
+// A name is listed even when the version is missing, as the tagging expects its map.
+func reachedPackages(lockFile types.LockFileInformation, start sbomTypes.Start) map[string]map[string]bool {
+	reached := map[string]map[string]bool{}
+	var visit func(name, version string)
+	visit = func(name, version string) {
+		versions, ok := lockFile.Dependencies[name]
+		if !ok || reached[name][version] {
+			return
+		}
+		if reached[name] == nil {
+			reached[name] = map[string]bool{}
+		}
+		reached[name][version] = true
+		for childName, childVersion := range versions[version].Dependencies {
+			visit(childName, childVersion)
+		}
+	}
+	for _, dep := range start.Dependencies {
+		visit(dep.Name, dep.Version)
+	}
+	for _, dep := range start.DevDependencies {
+		visit(dep.Name, dep.Version)
+	}
+	return reached
 }
 
 // startDependencies returns the installed version of each declared dependency.
