@@ -1,6 +1,7 @@
 package js
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
@@ -38,6 +39,9 @@ func Start(sourceCodeDir string, analysisId uuid.UUID) sbom.Output {
 
 	// Read package file
 	projectInformation, err := project_finder.ReadPackageFiles(sourceCodeDir)
+	if tooLarge(err) {
+		return output_generator.WriteFailureOutput(sbom.Output{}, start)
+	}
 	if err != nil {
 		exceptionManager.AddError(
 			"Unable to parse package file, is it a valid package.json?", exceptions.PACKAGE_FILE_PARSING_ERROR,
@@ -48,6 +52,9 @@ func Start(sourceCodeDir string, analysisId uuid.UUID) sbom.Output {
 
 	// package managed manifest files found
 	LockFileInformation, err := parser.ParseLockFile(projectInformation)
+	if tooLarge(err) {
+		return output_generator.WriteFailureOutput(sbom.Output{}, start)
+	}
 	if err != nil {
 		exceptionManager.AddError(
 			"Unable to parse lock file, is it a valid lockfile?", exceptions.LOCK_FILE_PARSING_ERROR,
@@ -62,6 +69,17 @@ func Start(sourceCodeDir string, analysisId uuid.UUID) sbom.Output {
 
 	return generate_output(start, workSpace, projectInformation, LockFileInformation)
 
+}
+
+// tooLarge records the error when a file is over the size the plugin reads.
+func tooLarge(err error) bool {
+	var tooLargeErr *file.TooLargeError
+	if !errors.As(err, &tooLargeErr) {
+		return false
+	}
+	description := tooLargeErr.Error() + ", so the project was not analyzed"
+	exceptionManager.AddError(description, exceptions.FILE_TOO_LARGE_ERROR, description, exceptions.FILE_TOO_LARGE_ERROR)
+	return true
 }
 
 func generate_output(start time.Time, workSpaceData map[string]sbom.WorkSpace, projectInformation types.ProjectInformation, LockFileInformation types.LockFileInformation) sbom.Output {

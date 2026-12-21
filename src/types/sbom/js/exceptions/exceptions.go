@@ -11,4 +11,5 @@ const (
 	CORRESPONDING_LOCK_FILE_MISSING             exceptions.ERROR_TYPE = "CorrespondingLockFileMissing"
 	PACKAGE_FILE_PARSING_ERROR                  exceptions.ERROR_TYPE = "PackageFileParsingException"
 	LOCK_FILE_PARSING_ERROR                     exceptions.ERROR_TYPE = "LockFileParsingException"
+	FILE_TOO_LARGE_ERROR                        exceptions.ERROR_TYPE = "FileTooLargeException"
 )

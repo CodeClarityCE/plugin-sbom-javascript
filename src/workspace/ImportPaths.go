@@ -11,6 +11,14 @@ type node struct{ name, version string }
 
 func (n node) key() string { return n.name + properties.VERSION_SEPERATOR + n.version }
 
+// keyIn reuses the entry's stored key, so paths do not allocate a string per step.
+func (n node) keyIn(workspace sbomTypes.WorkSpace) string {
+	if key := workspace.Dependencies[n.name][n.version].Key; key != "" {
+		return key
+	}
+	return n.key()
+}
+
 // fillImportPaths records, on every version, the top-level dependencies that install it
 // and the shortest path from each, split into prod and dev paths.
 func fillImportPaths(workspace sbomTypes.WorkSpace) sbomTypes.WorkSpace {
@@ -45,14 +53,15 @@ func fillImportPaths(workspace sbomTypes.WorkSpace) sbomTypes.WorkSpace {
 		if _, ok := workspace.Dependencies[root.name][root.version]; !ok {
 			continue
 		}
+		rootKey := root.keyIn(workspace)
 		for target, path := range shortestPaths(workspace, root) {
 			info := workspace.Dependencies[target.name][target.version]
 			if target == root {
 				info.IsTopLevel = true
 			}
 			if len(info.ImportingTopLevelDependencies) == 0 ||
-				info.ImportingTopLevelDependencies[len(info.ImportingTopLevelDependencies)-1] != root.key() {
-				info.ImportingTopLevelDependencies = append(info.ImportingTopLevelDependencies, root.key())
+				info.ImportingTopLevelDependencies[len(info.ImportingTopLevelDependencies)-1] != rootKey {
+				info.ImportingTopLevelDependencies = append(info.ImportingTopLevelDependencies, rootKey)
 			}
 			if s.dev {
 				info.DevImportPaths = append(info.DevImportPaths, path)
@@ -67,7 +76,7 @@ func fillImportPaths(workspace sbomTypes.WorkSpace) sbomTypes.WorkSpace {
 
 // shortestPaths walks breadth first from root and returns one shortest path to every reachable version.
 func shortestPaths(workspace sbomTypes.WorkSpace, root node) map[node][]string {
-	paths := map[node][]string{root: {root.key()}}
+	paths := map[node][]string{root: {root.keyIn(workspace)}}
 	queue := []node{root}
 	for len(queue) > 0 {
 		current := queue[0]
@@ -86,7 +95,10 @@ func shortestPaths(workspace sbomTypes.WorkSpace, root node) map[node][]string {
 			if _, ok := workspace.Dependencies[child.name][child.version]; !ok {
 				continue
 			}
-			path := append(append([]string{}, paths[current]...), child.key())
+			parent := paths[current]
+			path := make([]string, len(parent), len(parent)+1)
+			copy(path, parent)
+			path = append(path, child.keyIn(workspace))
 			paths[child] = path
 			queue = append(queue, child)
 		}

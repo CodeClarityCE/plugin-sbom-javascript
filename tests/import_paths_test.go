@@ -93,7 +93,8 @@ func TestImportPathsStayWithinTheirWorkspace(t *testing.T) {
 		ImportPaths:    [][]string{{"y@1.0.0"}},
 		DevImportPaths: [][]string{},
 	}, app["y@1.0.0"])
-	assert.Equal(t, importInfo{TopLevel: []string{}, ImportPaths: [][]string{}, DevImportPaths: [][]string{}}, app["x@1.0.0"])
+	// A workspace lists only the packages it reaches; the root lists them all.
+	assert.NotContains(t, app, "x@1.0.0")
 }
 
 // A cycle (a -> b -> a) must not loop, and the shortest path from each top-level wins.

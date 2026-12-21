@@ -3,15 +3,22 @@ package parser
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/CodeClarityCE/plugin-sbom-javascript/src/types"
 	packageManager "github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js/packageManager"
+	"github.com/CodeClarityCE/plugin-sbom-javascript/src/utils/file"
 )
 
 func ParseLockFile(projectInformation types.ProjectInformation) (types.LockFileInformation, error) {
 	// Read the lock file data
-	lockFileData, err := os.ReadFile(projectInformation.LockFile)
+	lockFile, err := os.Open(projectInformation.LockFile)
+	if err != nil {
+		return types.LockFileInformation{}, err
+	}
+	defer lockFile.Close()
+	lockFileData, err := file.ReadLimited(lockFile, filepath.Base(projectInformation.LockFile), file.LockFileLimit)
 	if err != nil {
 		return types.LockFileInformation{}, err
 	}
