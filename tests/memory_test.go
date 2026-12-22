@@ -24,6 +24,7 @@ import (
 // result costs about three times its size on top, so the analysis must stay well below.
 const (
 	analysisBoundKB      = 256 * 1024
+	productionLimitKB    = 384 * 1024
 	productionGoMemLimit = "320MiB"
 )
 
@@ -61,6 +62,10 @@ func TestLargeMonorepoStaysUnderTheMemoryLimit(t *testing.T) {
 	t.Logf("analysis peak %d MB, storing it %d MB, insert query %d MB", analysisKB/1024, storedKB/1024, bytes>>20)
 	if analysisKB > analysisBoundKB {
 		t.Fatalf("analysis peak %d MB is over %d MB", analysisKB/1024, analysisBoundKB/1024)
+	}
+	// Storing does not fit yet (CodeClarityCE/codeclarity-dev#565); this becomes a check once it does.
+	if storedKB > productionLimitKB {
+		t.Logf("storing peaks at %d MB, over the %d MB production gives the plugin", storedKB/1024, productionLimitKB/1024)
 	}
 }
 
