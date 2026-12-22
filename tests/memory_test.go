@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,6 +15,9 @@ import (
 	sbom "github.com/CodeClarityCE/plugin-sbom-javascript/src/types/sbom/js"
 	codeclarity "github.com/CodeClarityCE/utility-types/codeclarity_db"
 	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
+	"github.com/uptrace/bun/driver/pgdriver"
 )
 
 // Production gives the plugin 384M and sets GOMEMLIMIT to 320MiB. Storing the
@@ -54,7 +58,7 @@ func TestLargeMonorepoStaysUnderTheMemoryLimit(t *testing.T) {
 	if analysisKB == 0 {
 		t.Fatalf("child did not report its memory:\n%s", out)
 	}
-	t.Logf("analysis peak %d MB, with the stored JSON %d MB, result %d MB", analysisKB/1024, storedKB/1024, bytes>>20)
+	t.Logf("analysis peak %d MB, storing it %d MB, insert query %d MB", analysisKB/1024, storedKB/1024, bytes>>20)
 	if analysisKB > analysisBoundKB {
 		t.Fatalf("analysis peak %d MB is over %d MB", analysisKB/1024, analysisBoundKB/1024)
 	}
@@ -71,11 +75,24 @@ func TestMemoryChild(t *testing.T) {
 		t.Fatalf("analysis status %s: %v", out.AnalysisInfo.Status, out.AnalysisInfo.Errors)
 	}
 	analysisKB := peakRSSKB(t)
-	raw, err := json.Marshal(sbom.ConvertSbomToMap(out))
+	query := insertQuery(t, out)
+	fmt.Printf("memory-child-ok analysis=%d stored=%d bytes=%d\n", analysisKB, peakRSSKB(t), len(query))
+}
+
+// insertQuery builds the query the boilerplate's GenericSBOMHandler sends to store
+// the result: the map ConvertToMap returns, inserted through bun into a jsonb column.
+// It builds the same bytes Exec sends, without a database.
+func insertQuery(t *testing.T, out sbom.Output) []byte {
+	t.Helper()
+	connector := pgdriver.NewConnector(pgdriver.WithDSN("postgres://user@127.0.0.1:1/codeclarity?sslmode=disable"))
+	db := bun.NewDB(sql.OpenDB(connector), pgdialect.New())
+	defer db.Close()
+	result := codeclarity.Result{Result: sbom.ConvertSbomToMap(out), AnalysisId: uuid.New(), Plugin: "js-sbom"}
+	query, err := db.NewInsert().Model(&result).AppendQuery(db.QueryGen(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Printf("memory-child-ok analysis=%d stored=%d bytes=%d\n", analysisKB, peakRSSKB(t), len(raw))
+	return query
 }
 
 // peakRSSKB reads this process's peak resident memory from /proc, in kB.
